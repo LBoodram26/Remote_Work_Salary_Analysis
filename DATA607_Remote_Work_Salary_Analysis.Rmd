@@ -1,0 +1,346 @@
+---
+title: "Does Remote Work Affect Salaries in Data Science?"
+author: "Lakeranie Boodram"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+## Introduction
+
+Because I work from home, I was always curious if there was a pay difference for remote workers versus workers who go into the office each day. While there are definitely pros to working remotely, does it affect how much someone earns? I thought this project would be an interesting topic to work on, particularly because I am working in IT and would like to continue moving up in the data science area.
+
+In addition, I thought it would be interesting to examine more than just remote vs. on-site pay. In other words, when it comes to people who work from home or in person, does having more experience affect salary? Will it also have an impact on the salary of individuals who are working remotely?
+
+I found a dataset on Kaggle that had information regarding people working in data science and their respective salaries between 2020 and 2023. Furthermore, I thought it would be worth checking if there was a correlation between a countries economy and its salary levels, so I included data provided by the World Bank. I used R to aggregate the data and visualize trends in a way that made the comparison possible.
+
+The idea of doing this project felt like an extremely valuable learning process. I believe that salary plays an essential role in deciding whether to take on a position in the future; however, one should not forget about the potential possibility to have a remote job.
+
+## Research Questions
+
+- How do salaries compare across remote, hybrid and on-site jobs?
+- Does the relationship change depending on experience or company location?
+- Which job titles have the highest median salaries?
+- How have salaries changed across the years covered by the data?
+- How does GDP per capita relate to data science salaries across company locations?
+
+## Data Science Workflow (OSEMN)
+
+I followed the OSEMN workflow to organize my project. First, I obtain salary records from a CSV file and economic data from the World Bank API. Next, I scrub the data by checking missing values, repeated records and country codes. I explore the data through tables and charts, model salary differences using regression, and interpret the results in my conclusion.
+
+## Data Source and Approach
+
+I am using the [Data Science Salaries 2023 dataset](https://www.kaggle.com/datasets/arnabchaki/data-science-salaries-2023). The CSV is available through a public GitHub repository, so the analysis does not depend on a file saved on my computer. I will use salaries converted to US dollars to make comparisons easier. I will start by checking the data, then compare groups using counts, median salaries and charts. My second source is the [World Bank GDP per capita indicator](https://data.worldbank.org/indicator/NY.GDP.PCAP.CD), retrieved as JSON through its public API. I use this source to add economic context to the salary records by matching company country and year.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(jsonlite)
+theme_set(theme_minimal(base_size = 12))
+# Format salary columns for display without changing the underlying data.
+salary_table <- function(data) {
+  data %>%
+    mutate(across(any_of(c("average", "median_salary", "median_without_repeats")),
+                  ~ scales::dollar(.x, accuracy = 1))) %>%
+    rename_with(~ stringr::str_to_sentence(gsub("_", " ", .x))) %>%
+    knitr::kable()
+}
+```
+
+## Import and Explore the Data
+
+```{r import}
+url <- "https://raw.githubusercontent.com/E-Blanco/DS_SALARIES2023/HEAD/ds_salaries.csv"
+salary_data <- read_csv(url, show_col_types = FALSE)
+head(salary_data)
+dim(salary_data)
+glimpse(salary_data)
+```
+
+## Data Quality and Cleaning
+
+I checked for missing values and repeated rows. Since the dataset does not have a unique employee ID, identical rows could represent different employees. I keep them in the main analysis and check whether removing them changes the results later.
+
+```{r cleaning}
+colSums(is.na(salary_data))
+sum(duplicated(salary_data))
+clean_data <- salary_data %>%
+  filter(!is.na(salary_in_usd), salary_in_usd > 0,
+         remote_ratio %in% c(0, 50, 100)) %>%
+  mutate(work_arrangement = factor(remote_ratio,
+            levels = c(0, 50, 100), labels = c("On-site", "Hybrid", "Remote")),
+         experience = factor(experience_level,
+            levels = c("EN", "MI", "SE", "EX"),
+            labels = c("Entry", "Mid-level", "Senior", "Executive")),
+         size = factor(company_size, levels = c("S", "M", "L"),
+            labels = c("Small", "Medium", "Large")))
+nrow(clean_data)
+```
+
+## Salary by Work Arrangement
+
+I use the median as my main measure because a few unusually high salaries can pull the average upward.
+
+```{r arrangement}
+work_summary <- clean_data %>%
+  group_by(work_arrangement) %>%
+  summarize(records = n(), average = mean(salary_in_usd),
+            median_salary = median(salary_in_usd), .groups = "drop")
+salary_table(work_summary)
+ggplot(work_summary, aes(work_arrangement, median_salary, fill = work_arrangement)) +
+  geom_col(show.legend = FALSE) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Median salary by work arrangement", x = NULL, y = "Salary (USD)")
+```
+
+On-site jobs had the highest median salary ($139,600), followed closely by remote jobs ($135,000). Hybrid jobs had a much lower median of $63,312, but this group also had far fewer records.
+
+```{r distribution}
+ggplot(clean_data, aes(work_arrangement, salary_in_usd, fill = work_arrangement)) +
+  geom_boxplot(show.legend = FALSE) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "How salaries vary within each group", x = NULL, y = "Salary (USD)")
+```
+
+The boxplot shows why the median alone does not tell the whole story. Salaries vary within each work arrangement, and some people earn much more than others in the same group.
+
+## Experience and Remote Work
+
+Comparing employees at similar experience levels helps make the salary comparison more meaningful.
+
+```{r experience}
+experience_summary <- clean_data %>%
+  filter(!is.na(experience)) %>%
+  group_by(experience, work_arrangement) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop")
+salary_table(experience_summary)
+ggplot(experience_summary, aes(experience, median_salary, fill = work_arrangement)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Median salary by experience and work arrangement", x = NULL, y = "Salary (USD)", fill = "Work arrangement")
+```
+
+Remote workers at the senior and executive levels had higher median salaries than on-site workers at those levels. At entry and mid-level, the opposite was true. The executive hybrid group had only six records, so that comparison should be treated with caution.
+
+## Highest-Paying Job Titles
+
+I include only titles with at least 20 records so that a job title with just one unusually high salary does not dominate the comparison.
+
+```{r titles}
+job_summary <- clean_data %>%
+  group_by(job_title) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop") %>%
+  filter(records >= 20) %>%
+  slice_max(median_salary, n = 10, with_ties = FALSE)
+salary_table(job_summary)
+ggplot(job_summary, aes(reorder(job_title, median_salary), median_salary)) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Top 10 job titles by median salary", x = NULL, y = "Salary (USD)")
+```
+
+Applied Scientist had the highest median salary among the titles included in this comparison, at about $191,738. Data Science Manager came next at $183,780. This comparison includes all work arrangements, not just remote jobs.
+
+## Company Location and Size
+
+Salary differences may reflect where companies are based and how large they are. I compare the five most represented company locations and show group counts alongside salaries.
+
+```{r company}
+top_locations <- clean_data %>% count(company_location, sort = TRUE) %>% slice_head(n = 5)
+location_summary <- clean_data %>%
+  filter(company_location %in% top_locations$company_location) %>%
+  group_by(company_location, work_arrangement) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop")
+salary_table(location_summary)
+size_summary <- clean_data %>% filter(!is.na(size), !is.na(experience)) %>%
+  group_by(size, experience) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop")
+ggplot(size_summary, aes(size, experience, fill = median_salary)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = paste0(scales::dollar(median_salary, accuracy = 1), "\nn=", records)), size = 3) +
+  scale_fill_gradient(low = "white", high = "steelblue", labels = scales::label_dollar()) +
+  labs(title = "Salary by company size and experience", x = "Company size", y = "Experience", fill = "Median")
+```
+
+The heatmap helps show how experience and company size relate to pay. The counts in each cell are important because a median based on a small group may be less representative. The location table also shows that US on-site and remote jobs had the same median salary of $145,000 before adjusting for other factors.
+
+## Adding Economic Data from the World Bank API
+
+I wanted to understand whether salary differences across countries might also be related to the economies where companies are located. GDP per capita measures economic output per person, not average pay or the cost of living. I use the World Bank's current US dollar indicator for 2020 through 2023 so that the years match the salary dataset.
+
+```{r world-bank-import}
+wb_url <- paste0(
+  "https://api.worldbank.org/v2/country/all/indicator/NY.GDP.PCAP.CD",
+  "?date=2020:2023&format=json&per_page=2000&source=2"
+)
+wb_response <- jsonlite::fromJSON(wb_url, flatten = TRUE)
+stopifnot(length(wb_response) == 2, wb_response[[1]]$pages == 1,
+          is.data.frame(wb_response[[2]]))
+gdp_data <- wb_response[[2]] %>%
+  transmute(company_location = country.id,
+            country_name = country.value,
+            work_year = as.integer(date),
+            gdp_per_capita = as.numeric(value)) %>%
+  filter(company_location %in% clean_data$company_location)
+stopifnot(!anyDuplicated(gdp_data[c("company_location", "work_year")]))
+head(gdp_data)
+```
+
+The API returns nested JSON rather than a regular CSV table. I flatten the response, select the fields I need, and convert the year to a number. The company location uses two-letter country codes in both sources, which makes it possible to join the tables without relying on country names.
+
+```{r join-sources}
+combined_data <- clean_data %>%
+  left_join(gdp_data, by = c("company_location", "work_year"))
+stopifnot(nrow(combined_data) == nrow(clean_data))
+match_summary <- combined_data %>%
+  summarize(total_records = n(),
+            matched_records = sum(!is.na(gdp_per_capita)),
+            unmatched_records = sum(is.na(gdp_per_capita)))
+knitr::kable(match_summary, col.names = c("Total salary records",
+  "Records with GDP data", "Records without GDP data"))
+combined_data %>% filter(is.na(gdp_per_capita)) %>%
+  count(company_location, work_year, sort = TRUE) %>%
+  knitr::kable()
+```
+
+A left join keeps every salary record, even when GDP data is unavailable. I check that joining the tables does not increase the number of records. For the economic comparison only, I exclude records without a positive GDP value. There are `r match_summary$matched_records` matched salary records and `r match_summary$unmatched_records` without GDP values.
+
+```{r economic-analysis}
+economic_summary <- combined_data %>%
+  filter(!is.na(gdp_per_capita), gdp_per_capita > 0) %>%
+  group_by(company_location, country_name, work_year, gdp_per_capita) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd),
+            .groups = "drop") %>%
+  filter(records >= 10)
+stopifnot(nrow(economic_summary) >= 3,
+          sd(economic_summary$gdp_per_capita) > 0,
+          sd(economic_summary$median_salary) > 0)
+# Compare country-year groups rather than repeating GDP for every worker.
+gdp_correlation <- cor(economic_summary$gdp_per_capita,
+                       economic_summary$median_salary, method = "spearman")
+knitr::kable(economic_summary %>%
+  arrange(desc(records)) %>%
+  mutate(across(c(gdp_per_capita, median_salary),
+                ~ scales::dollar(.x, accuracy = 1))),
+  col.names = c("Country code", "Country", "Year", "GDP per capita",
+                "Records", "Median salary"))
+ggplot(economic_summary, aes(gdp_per_capita, median_salary)) +
+  geom_point(aes(color = factor(work_year), size = records), alpha = 0.7) +
+  scale_x_continuous(labels = scales::label_dollar()) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Data science pay and GDP per capita",
+       subtitle = "Country-year groups with at least 10 salary records",
+       x = "GDP per capita (current USD)", y = "Median salary (USD)",
+       color = "Year", size = "Salary records")
+```
+
+The Spearman rank correlation is `r round(gdp_correlation, 2)` across `r nrow(economic_summary)` country-year groups. `r if (gdp_correlation > 0) "The positive value suggests that groups with higher GDP per capita tend to have higher median salaries in this sample." else if (gdp_correlation < 0) "The negative value suggests that groups with higher GDP per capita tend to have lower median salaries in this sample." else "The rank correlation shows no overall monotonic relationship in this sample."` This comparison gives each country-year group equal weight and is descriptive, since countries can appear in multiple years. It does not establish that GDP causes salary differences or explain the remote salary gap on its own.
+
+## Salary Trends Over Time
+
+These are comparisons of yearly records, not changes in the salaries of the same employees.
+
+```{r trends}
+year_summary <- clean_data %>% group_by(work_year, work_arrangement) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop")
+salary_table(year_summary)
+ggplot(year_summary, aes(work_year, median_salary, color = work_arrangement)) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = sort(unique(clean_data$work_year))) +
+  scale_y_continuous(labels = scales::label_dollar()) +
+  labs(title = "Median salary over time", x = "Year", y = "Salary (USD)", color = "Work arrangement")
+```
+
+Median salaries for both remote and on-site jobs rose between 2020 and 2023 in this sample. Hybrid salaries did not follow the same pattern. The early years have fewer records, and the mix of jobs may have changed over time.
+
+## A More Comparable Group
+
+To reduce differences caused by location and employment type, I also compare full-time employees who live and work in the United States. I use regression to estimate salary differences while accounting for experience, job title, company size and year. Only job titles with at least 20 records in this subset are included.
+
+```{r adjusted}
+us_data <- clean_data %>%
+  filter(company_location == "US", employee_residence == "US", employment_type == "FT",
+         !is.na(experience), !is.na(size), !is.na(job_title), !is.na(work_year)) %>%
+  group_by(job_title) %>% filter(n() >= 20) %>% ungroup() %>% droplevels()
+us_summary <- us_data %>% group_by(work_arrangement) %>%
+  summarize(records = n(), median_salary = median(salary_in_usd), .groups = "drop")
+salary_table(us_summary)
+model <- lm(log(salary_in_usd) ~ work_arrangement + experience + job_title + size + factor(work_year), data = us_data)
+coefs <- summary(model)$coefficients
+terms <- grep("^work_arrangement", rownames(coefs), value = TRUE)
+ci <- confint(model, parm = terms)
+adjusted <- data.frame(comparison = terms,
+  percent_difference = 100 * (exp(coefs[terms, "Estimate"]) - 1),
+  lower_95 = 100 * (exp(ci[, 1]) - 1), upper_95 = 100 * (exp(ci[, 2]) - 1))
+adjusted_display <- adjusted %>%
+  mutate(comparison = recode(comparison,
+    work_arrangementHybrid = "Hybrid vs. on-site",
+    work_arrangementRemote = "Remote vs. on-site")) %>%
+  rename(`Comparison` = comparison, `Estimated difference (%)` = percent_difference,
+         `Lower 95% limit (%)` = lower_95, `Upper 95% limit (%)` = upper_95)
+knitr::kable(adjusted_display, digits = 1, row.names = FALSE)
+```
+
+After accounting for the other variables, remote salaries were estimated to be 0.3% lower than on-site salaries. The 95% confidence interval ranged from 2.7% lower to 2.3% higher, so the model does not provide clear evidence of a salary difference. Hybrid salaries were estimated to be 5.2% lower, but that interval also included zero. These estimates describe associations in this subset, not the effect of switching to remote work.
+
+## Visualizing the Adjusted Salary Differences
+
+I added a coefficient plot to make the regression results easier to understand. Instead of looking at a table of numbers, I can see the estimated difference and the range of uncertainty at the same time. This is an additional visualization technique I explored for the project.
+
+```{r coefficient-plot}
+plot_adjusted <- adjusted %>%
+  mutate(comparison = recode(comparison,
+    work_arrangementHybrid = "Hybrid vs. on-site",
+    work_arrangementRemote = "Remote vs. on-site"))
+ggplot(plot_adjusted, aes(x = percent_difference, y = comparison)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_segment(aes(x = lower_95, xend = upper_95,
+                   yend = comparison), linewidth = 1, color = "steelblue") +
+  geom_point(size = 3, color = "steelblue") +
+  scale_x_continuous(labels = scales::label_number(suffix = "%")) +
+  labs(title = "Adjusted salary differences",
+       subtitle = "Full-time US employees: estimates and 95% confidence intervals",
+       x = "Estimated difference from on-site work", y = NULL)
+```
+
+The dashed line represents no salary difference. Both confidence intervals cross this line, meaning the model does not provide clear evidence that either remote or hybrid employees earn differently from on-site employees after accounting for the included factors. The hybrid interval is wider, and the US hybrid group is much smaller.
+
+## Sensitivity Check
+
+```{r sensitivity}
+unique_summary <- distinct(salary_data) %>%
+  filter(!is.na(salary_in_usd), salary_in_usd > 0, remote_ratio %in% c(0, 50, 100)) %>%
+  mutate(work_arrangement = factor(remote_ratio, levels = c(0, 50, 100), labels = c("On-site", "Hybrid", "Remote"))) %>%
+  group_by(work_arrangement) %>%
+  summarize(records_without_repeats = n(), median_without_repeats = median(salary_in_usd), .groups = "drop")
+salary_table(left_join(work_summary, unique_summary, by = "work_arrangement"))
+```
+
+I found 1,171 repeated rows. Removing them left 2,584 records and changed the median salaries to $137,500 for on-site, $130,000 for remote and $63,312 for hybrid. The overall ranking stayed the same. Since there is no employee ID to confirm whether repeated rows are actual duplicates, I kept all valid records in the main analysis.
+
+## Findings and Conclusion
+
+Before I started this project, I wanted to find out if people who work from home make more or less money than those who work in an office. Since I work remotely, I thought this would be an interesting topic to explore, especially as I continue my education in data science.
+
+After analyzing the data, I noticed that those working onsite had a median salary of $139,600 versus those who worked remotely who had a median salary of $135,000. Hybrid employees had the lowest median salary at $63,312, but again, there were not as many hybrid employees in this sample so one needs to think about that if you are to compare the two data groups.
+
+What surprised me was that among the remote employees who had senior or executive-level titles, their median salary exceeded that of their counterparts working on-site. On the other hand, after looking further, I found that when considering full-time U.S.-based employees in our data, the pay gap between remote and on-site employees was almost nonexistent once taking into account variables such as tenure, title, size of the firm, and year.
+
+Adding the World Bank data helped me understand how a country's economy may be related to salaries. The correlation between GDP per capita and median salary was 0.94 across the country and year groups I analyzed. This showed a strong positive relationship, meaning that countries with a higher GDP per capita generally had higher salaries in my analysis. However, this does not mean that GDP or remote work directly causes higher salaries.
+
+The project helped me realize that simply working remotely doesn't mean you'll be earning significantly more or significantly less. Factors such as experience, job level and geography also have an impact. I also noticed in the data that "Applied Scientist" yielded the highest salaries of all job levels which had enough data points. The median salary of remote or on-prem employees both trended upward over the span of years represented in the data although I think it doesn't necessarily imply that everyone received a promotion or salary increase.
+
+As someone who wants to continue growing in the technology and data science field, this project gave me a better understanding of what to look for when exploring future job opportunities.
+
+
+## Limitations and Next Steps
+
+It is important to realize that this dataset encompasses past salaries and hence is not necessarily relevant to the present-day job market. The dataset does not capture all workers with the same probability, and there is no identifier to identify if a worker appears on the list multiple times. Education level, specific number of years' experience and exact benefits are some of the variables not considered for analysis. While GDP per capita is a useful overall measure of the economic activity of a country and it is useful in understanding the economic growth, this variable does not tell about the economic standing of an individual worker.
+
+## References
+
+- Chaki, A. [Data Science Salaries 2023](https://www.kaggle.com/datasets/arnabchaki/data-science-salaries-2023). Kaggle.
+- E-Blanco. [Public CSV repository](https://github.com/E-Blanco/DS_SALARIES2023). GitHub.
+- Wickham, H., Çetinkaya-Rundel, M., & Grolemund, G. [R for Data Science](https://r4ds.hadley.nz/).
+- World Bank. [GDP per capita (current US$)](https://data.worldbank.org/indicator/NY.GDP.PCAP.CD), World Development Indicators. [API documentation](https://datahelpdesk.worldbank.org/knowledgebase/articles/898581-api-basic-call-structures).
+- ChatGPT: assistance with errors in R code.
